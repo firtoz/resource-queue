@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+const exec = promisify(execFile);
+const entry = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
+const node = process.execPath;
+const worker = [
+  "const fs = require('node:fs');",
+  "const [started, release, literal] = process.argv.slice(1);",
+  "console.log(literal);",
+  "fs.writeFileSync(started, '');",
+  "const timer = setInterval(() => { if (fs.existsSync(release)) clearInterval(timer); }, 20);",
+].join("\n");
+
+async function fixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), "resource-queue-test-"));
+  const releases = [];
+  const dispatchers = [];
+  const args = (...rest) => ["--disable-warning=ExperimentalWarning", entry, "--queue", directory, ...rest];
+  const cli = (...rest) => exec(node, args(...rest), { timeout: 10_000 });
+  const json = async (...rest) => JSON.parse((await cli(...rest)).stdout);
+
+  const dispatcher = (...flags) => {
+    const child = spawn(node, args("run", ...flags), { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const closed = once(child, "close").then(([code, signal]) => ({ code, signal, stdout, stderr }));
+    const handle = { child, closed };
+    dispatchers.push(handle);
+    return handle;
+  };
+
+  t.after(async () => {
+    for (const path of releases) writeFileSync(path, "");
+    for (const { child, closed } of dispatchers) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await closed;
+    }
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await json("init", "--pool", "gpu=1", "--pool", "sim=2", "--pool", "printer=1");
+  return {
+    directory, cli, json, dispatcher,
+    submit: async (name, ...requirements) => {
+      const start = join(directory, `${name}-started`);
+      const end = join(directory, `${name}-release`);
+      releases.push(end);
+      const record = await json("submit", ...requirements.flatMap((resource) => ["--require", resource]),
+        "--label", name, "--", node, "-e", worker, start, end, "$(echo literal); *");
+      return { ...record, start, end };
+    },
+  };
+}
+
+async function started(...jobs) {
+  const deadline = performance.now() + 5_000;
+  while (!jobs.every((job) => existsSync(job.start))) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${jobs.map((job) => job.label)}.`);
+    await delay(20);
+  }
+}
+
+test("capacity, FIFO across overlapping pools, independent work, and durable markers", { timeout: 25_000 }, async (t) => {
+  const queue = await fixture(t);
+  const first = await queue.submit("first", "gpu=1");
+  const simulations = await Promise.all([queue.submit("sim-a", "sim=1"), queue.submit("sim-b", "sim=1")]);
+  const older = await queue.submit("both", "gpu=1", "sim=2");
+  const later = await queue.submit("later-sim", "sim=1");
+  const independent = await queue.submit("independent", "printer=1");
+  const { closed } = queue.dispatcher("--until-idle");
+
+  await started(first, ...simulations, independent);
+  assert.equal((await queue.json("status", String(older.id))).state, "queued");
+  const duplicate = await queue.dispatcher("--until-idle").closed;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /already holds/);
+
+  for (const job of simulations) writeFileSync(job.end, "");
+  await Promise.all(simulations.map((job) => queue.json("wait", String(job.id))));
+  assert.equal((await queue.json("status", String(later.id))).state, "queued");
+  assert.equal(existsSync(older.start), false);
+  writeFileSync(first.end, "");
+  await started(older);
+  assert.equal(existsSync(later.start), false);
+  writeFileSync(older.end, "");
+  await started(later);
+  writeFileSync(later.end, "");
+  writeFileSync(independent.end, "");
+
+  const result = await closed;
+  assert.equal(result.code, 0, result.stderr);
+  const markers = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(markers.length, 12);
+  for (const job of [first, ...simulations, older, later, independent]) {
+    const value = await queue.json("wait", String(job.id));
+    assert.equal(value.state, "succeeded");
+    assert.deepEqual(markers.filter((event) => event.jobId === job.id).map((event) => [event.event, event.at]), [
+      ["start", value.startedAt], ["end", value.endedAt],
+    ]);
+    assert.equal((await queue.cli("logs", String(job.id))).stdout, "$(echo literal); *\n");
+  }
+});
+
+test("invalid requests, wait timeout, cancellation, and spawn failure", { timeout: 18_000 }, async (t) => {
+  const queue = await fixture(t);
+  await assert.rejects(queue.cli("submit", "--require", "sim=3", "--", node), { stderr: /capacity 2/ });
+  await assert.rejects(queue.cli("submit", "--require", "typo=1", "--", node), { stderr: /Unknown pool/ });
+  const queued = await queue.submit("queued", "gpu=1");
+  await assert.rejects(queue.cli("wait", String(queued.id), "--timeout", "1"), { code: 124, stdout: /"state":"queued"/ });
+  assert.equal((await queue.json("cancel", String(queued.id))).state, "canceled");
+
+  const active = await queue.submit("active", "gpu=1");
+  const next = await queue.submit("next", "gpu=1");
+  const failure = await queue.json("submit", "--require", "gpu=1", "--", join(queue.directory, "missing"));
+  const { closed } = queue.dispatcher("--until-idle");
+  await started(active);
+  assert.equal((await queue.json("cancel", String(active.id))).state, "running");
+  await started(next);
+  await assert.rejects(queue.cli("wait", String(active.id)), { code: 1, stdout: /"state":"canceled"/ });
+  assert.equal(existsSync(queued.start), false);
+  writeFileSync(next.end, "");
+  const result = await closed;
+  assert.equal(result.code, 0, result.stderr);
+  await assert.rejects(queue.cli("wait", String(failure.id)), { code: 1, stdout: /ENOENT/ });
+});
+
+test("stranded reservations require acknowledgment and a stopped process group", { timeout: 15_000 }, async (t) => {
+  const queue = await fixture(t);
+  const unknown = await queue.submit("unknown", "gpu=1");
+  const known = await queue.submit("known", "sim=1");
+  const child = spawn(node, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const stopped = once(child, "close");
+  t.after(async () => { child.kill(); await stopped; });
+
+  const db = new DatabaseSync(join(queue.directory, "queue.sqlite"));
+  db.prepare("UPDATE jobs SET state = 'starting', startedAt = ? WHERE id = ?").run(new Date().toISOString(), unknown.id);
+  db.prepare("UPDATE jobs SET state = 'running', startedAt = ?, pid = ? WHERE id = ?").run(new Date().toISOString(), child.pid, known.id);
+  db.close();
+
+  const waiting = await queue.submit("waiting", "gpu=1");
+  const attempt = await queue.dispatcher("--until-idle").closed;
+  assert.equal(attempt.code, 1);
+  assert.match(attempt.stderr, /retain reservations/);
+  assert.equal(existsSync(waiting.start), false);
+  await assert.rejects(queue.cli("recover", String(unknown.id)), { stderr: /confirm-stopped/ });
+  await assert.rejects(queue.cli("recover", String(known.id), "--confirm-stopped"), { stderr: /still exists/ });
+  child.kill();
+  await stopped;
+
+  for (const job of [unknown, known]) {
+    assert.equal((await queue.json("recover", String(job.id), "--confirm-stopped")).state, "interrupted");
+  }
+  writeFileSync(waiting.end, "");
+  const resumed = await queue.dispatcher("--until-idle").closed;
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal((await queue.json("status", String(waiting.id))).state, "succeeded");
+});
+
+test("a graceful shutdown drains active jobs and preserves the queue", { timeout: 15_000 }, async (t) => {
+  const queue = await fixture(t);
+  const active = await queue.submit("active", "gpu=1");
+  const waiting = await queue.submit("waiting", "gpu=1");
+  const { child, closed } = queue.dispatcher();
+  await started(active);
+
+  child.kill("SIGTERM");
+  writeFileSync(active.end, "");
+  const drained = await closed;
+  assert.equal(drained.code, 0, drained.stderr);
+  assert.equal((await queue.json("status", String(active.id))).state, "succeeded");
+  assert.equal((await queue.json("status", String(waiting.id))).state, "queued");
+
+  writeFileSync(waiting.end, "");
+  const resumed = await queue.dispatcher("--until-idle").closed;
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal((await queue.json("status", String(waiting.id))).state, "succeeded");
+});

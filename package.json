@@ -1,0 +1,17 @@
+{
+  "name": "resource-queue",
+  "version": "0.1.0",
+  "description": "A local queue for agents sharing GPUs, simulators, and other finite resources",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "os": ["linux", "darwin"],
+  "repository": { "type": "git", "url": "https://github.com/firtoz/resource-queue.git" },
+  "bin": { "resource-queue": "dist/cli.mjs" },
+  "files": ["dist", "skills", "src", "scripts/build.mjs"],
+  "scripts": {
+    "build": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test"
+  }
+}
