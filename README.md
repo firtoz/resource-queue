@@ -36,6 +36,19 @@ resource-queue submit --require simulator=1 --label app-smoke -- npm run test:mo
 resource-queue submit --require gpu=1 --require simulator=1 --label integration -- npm run test:integration
 ```
 
+Use a shared pool when different workloads compete for the same machine.
+For example, configure `--pool workstation=1` on a new queue when a
+CPU-heavy build could skew a GPU benchmark. From their respective
+checkouts, both jobs request that slot:
+
+```sh
+resource-queue submit --require workstation=1 --label render-baseline -- npm run benchmark
+resource-queue submit --require workstation=1 --label rust-tests -- cargo test
+```
+
+On an existing queue, use the pool name that participants already share,
+even if that pool is called `gpu`.
+
 If tests must select an individual simulator, configure `--pool sim-a=1 --pool sim-b=1` and pass the corresponding device ID as part of the job. For example, `resource-queue submit --require sim-a=1 -- env DEVICE_ID=simulator-a-id npm run test:mobile` reserves `sim-a`. Your test command uses `DEVICE_ID` to select the device. A shared capacity of `simulator=2` tracks how many jobs may run at once. Device selection is up to the job or its allocator.
 
 The command and each argument after `--` go directly to the child process. It inherits the dispatcher's environment and receives no interactive input. Use an absolute executable path or the dispatcher's `PATH`. For per-job environment variables, use an explicit command such as `env MODE=baseline npm run benchmark`. Use commands that keep their work in the launched process group. The queue coordinates participating commands on one machine and relies on the trust of everyone who can submit to it. The queue directory can contain job arguments, working paths and logs.

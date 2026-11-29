@@ -1,11 +1,16 @@
 ---
 name: resource-queue
-description: Coordinate commands from multiple agents sharing finite hardware on one machine. Use for GPU benchmarks, simulators, or other jobs when the user provides a Resource Queue or wants shared resource reservations.
+description: Coordinate commands from multiple agents sharing finite hardware on one machine. Use for GPU benchmarks, simulators, heavy builds, or test suites that compete for shared machine capacity.
 ---
 
 # Resource Queue
 
 Use the same queue directory and pool names as every agent competing for the hardware. Pass `--queue DIRECTORY` before the subcommand or set `RESOURCE_QUEUE_DIR`. Confirm the existing pool capacities with `resource-queue status` before scheduling work. When setting up a queue at the user's request, assign one slot to an exclusive resource and enough slots for genuinely interchangeable devices. A slot represents capacity. Name individual device pools when the command must claim one specific device.
+
+Reserve the same pool for workloads that compete for the same bottleneck.
+A CPU-heavy build or test suite can skew a GPU benchmark through CPU, memory,
+or disk contention. Both can request `workstation=1` on a new queue or the
+pool name participants already use, such as `gpu=1`.
 
 One dispatcher runs per queue. For a new queue, start `resource-queue run` in a durable terminal or session. When a queue already has a dispatcher, submit jobs to it.
 
