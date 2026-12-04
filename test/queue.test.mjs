@@ -83,6 +83,12 @@ test("capacity, FIFO across overlapping pools, independent work, and durable mar
   const { closed } = queue.dispatcher("--until-idle");
 
   await started(first, ...simulations, independent);
+  const live = await queue.json("inspect");
+  assert.equal(live.dispatcherLockHeld, true);
+  assert.equal(live.queued, 2);
+  assert.deepEqual(live.pools.gpu, { capacity: 1, reserved: 1, available: 0 });
+  assert.equal(live.active.find((job) => job.id === first.id).processGroup, "live");
+  await assert.rejects(queue.cli("recover", "--stopped"), { stderr: /already holds/ });
   assert.equal((await queue.json("status", String(older.id))).state, "queued");
   const duplicate = await queue.dispatcher("--until-idle").closed;
   assert.equal(duplicate.code, 1);
@@ -139,6 +145,10 @@ test("invalid requests, wait timeout, cancellation, and spawn failure", { timeou
 
 test("stranded reservations require acknowledgment and a stopped process group", { timeout: 15_000 }, async (t) => {
   const queue = await fixture(t);
+  const empty = await queue.json("inspect");
+  assert.equal(empty.dispatcherLockHeld, false);
+  assert.equal(empty.queued, 0);
+  assert.equal(existsSync(join(queue.directory, "dispatcher.sqlite")), false);
   const unknown = await queue.submit("unknown", "gpu=1");
   const known = await queue.submit("known", "sim=1");
   const child = spawn(node, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
@@ -155,14 +165,32 @@ test("stranded reservations require acknowledgment and a stopped process group",
   assert.equal(attempt.code, 1);
   assert.match(attempt.stderr, /retain reservations/);
   assert.equal(existsSync(waiting.start), false);
+  await queue.json("cancel", String(known.id));
+  const stranded = await queue.json("inspect");
+  assert.equal(stranded.dispatcherLockHeld, false);
+  assert.equal(stranded.queued, 1);
+  assert.deepEqual(stranded.active.map(({ id, processGroup }) => [id, processGroup]), [
+    [unknown.id, "unknown"], [known.id, "live"],
+  ]);
+  assert.ok(stranded.active.find((job) => job.id === known.id).cancelRequestedAt);
+  assert.deepEqual(await queue.json("recover", "--stopped"), {
+    recovered: [],
+    skipped: [{ id: unknown.id, pid: null, processGroup: "unknown" }, { id: known.id, pid: child.pid, processGroup: "live" }],
+  });
+  assert.doesNotThrow(() => process.kill(child.pid, 0));
   await assert.rejects(queue.cli("recover", String(unknown.id)), { stderr: /confirm-stopped/ });
   await assert.rejects(queue.cli("recover", String(known.id), "--confirm-stopped"), { stderr: /still exists/ });
+  await assert.rejects(queue.cli("recover", String(known.id), "--stopped"), { stderr: /without a job ID/ });
   child.kill();
   await stopped;
 
-  for (const job of [unknown, known]) {
-    assert.equal((await queue.json("recover", String(job.id), "--confirm-stopped")).state, "interrupted");
-  }
+  assert.deepEqual(await queue.json("recover", "--stopped"), {
+    recovered: [known.id],
+    skipped: [{ id: unknown.id, pid: null, processGroup: "unknown" }],
+  });
+  assert.equal((await queue.json("status", String(known.id))).state, "interrupted");
+  assert.equal((await queue.json("status", String(waiting.id))).state, "queued");
+  assert.equal((await queue.json("recover", String(unknown.id), "--confirm-stopped")).state, "interrupted");
   writeFileSync(waiting.end, "");
   const resumed = await queue.dispatcher("--until-idle").closed;
   assert.equal(resumed.code, 0, resumed.stderr);
