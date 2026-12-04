@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { cancel, getJob, init, listJobs, logPath, openStore, submit } from "./store.mjs";
 import type { Amounts, Store } from "./store.mjs";
-import { pollMs, recover, runDispatcher } from "./runner.mjs";
+import { inspect, pollMs, recover, recoverStopped, runDispatcher } from "./runner.mjs";
 
 const help = `Usage: resource-queue [--queue DIRECTORY] COMMAND
 
@@ -17,10 +17,12 @@ Use --queue or RESOURCE_QUEUE_DIR to identify the shared local queue.
   run [--until-idle]
   submit --require NAME=UNITS [--require NAME=UNITS ...] [--cwd PATH] [--label LABEL] -- PROGRAM [ARG ...]
   status [JOB_ID]
+  inspect
   wait JOB_ID [--timeout SECONDS]
   logs JOB_ID
   cancel JOB_ID
   recover JOB_ID --confirm-stopped
+  recover --stopped
 
 Actions emit JSON, and logs prints the combined stdout and stderr of the job.
 `;
@@ -134,6 +136,11 @@ async function main(argv: string[]): Promise<void> {
         }
         break;
       }
+      case "inspect": {
+        parseArgs({ args });
+        print(inspect(directory, store));
+        break;
+      }
       case "wait": {
         const { values, positionals } = parseArgs({
           args,
@@ -161,8 +168,15 @@ async function main(argv: string[]): Promise<void> {
         const { values, positionals } = parseArgs({
           args,
           allowPositionals: true,
-          options: { "confirm-stopped": { type: "boolean" } },
+          options: { "confirm-stopped": { type: "boolean" }, stopped: { type: "boolean" } },
         });
+        if (values.stopped) {
+          if (positionals.length || values["confirm-stopped"]) {
+            throw new Error("Use recover --stopped without a job ID or --confirm-stopped.");
+          }
+          print(recoverStopped(directory, store));
+          break;
+        }
         const id = requireJobId(positionals);
         if (!values["confirm-stopped"]) throw new Error("Verify the old process is gone before passing --confirm-stopped.");
         print(recover(directory, store, id));

@@ -57,6 +57,7 @@ Each submission returns JSON with an integer job ID. Keep the ID or provide a la
 
 ```sh
 resource-queue status
+resource-queue inspect
 resource-queue status 1
 resource-queue wait 1 --timeout 600
 resource-queue logs 1
@@ -72,7 +73,14 @@ Jobs acquire all their requested slots together. Submission order is preserved f
 
 Ctrl+C or SIGTERM asks the dispatcher to drain its active jobs and stop taking new ones. Queued jobs remain available for its next run. To interrupt an active job while draining, use `cancel` in a second terminal.
 
-If the dispatcher is killed, its OS lock is released and any jobs it had reserved keep their slots in the database. They may still be running. Stop any new dispatcher, inspect the old job's PID and process group, and verify that the command and its children have exited before running `resource-queue recover JOB_ID --confirm-stopped`. A job can show `starting` without a PID if the dispatcher stopped between launching the process and saving its PID. In that case identify the old command from its stored arguments, working directory, timestamps, and log. Confirm it is gone before recovering. Recovery marks the job interrupted. Submit a new job to retry after accounting for any partial output from the first attempt.
+If the dispatcher is killed, its OS lock is released. Jobs that it reserved keep their slots and may still be running. Run `resource-queue inspect` for a snapshot of the dispatcher lock, queued count, pool usage, and active jobs. Each active job shows its PID, process group state, and any pending cancellation. Use `status JOB_ID` for its full command and working directory.
+
+With the dispatcher stopped, run `resource-queue recover --stopped`. It releases reservations whose recorded process groups are gone, marks those jobs interrupted, and reports the IDs it skipped. You can run it again after more groups exit. Queued jobs remain available for the next `run`.
+
+- For a `live` group, inspect its members before stopping the old command. For example, `ps -eo pid,ppid,pgid,stat,args` shows process group IDs. A pending cancellation alone leaves a stranded job running while the dispatcher is down. Once the group exits, rerun `recover --stopped`.
+- For an `unknown` group, the dispatcher may have stopped before saving the PID. Identify the old command using its arguments, working directory, timestamps, and log. Once you confirm the command and its children are gone, use `resource-queue recover JOB_ID --confirm-stopped`.
+
+Start the dispatcher again once the reservations are cleared. Submit a new job to retry after accounting for any partial output from the interrupted attempt.
 
 ## Install the agent skill
 

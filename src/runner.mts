@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireDispatcher, activeJobs, finish, getJob, logPath, markRunning, reserveNext } from "./store.mjs";
+import { acquireDispatcher, activeJobs, dispatcherLockHeld, finish, getJob, logPath, markRunning, queuedJobCount, reserveNext } from "./store.mjs";
 import type { Job, Store } from "./store.mjs";
 
 type ProcessResult = { exitCode: number | null; signal: string | null; error: string | null };
@@ -32,6 +32,29 @@ function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
     if (signal === 0 && (error as NodeJS.ErrnoException).code === "EPERM") return true;
     throw error;
   }
+}
+
+function processGroupState(pid: Job["pid"]): "unknown" | "live" | "gone" {
+  if (pid === null || !Number.isSafeInteger(pid) || pid <= 1) return "unknown";
+  return signalGroup(pid, 0) ? "live" : "gone";
+}
+
+export function inspect(directory: string, store: Store) {
+  ensureSupportedPlatform();
+  const lockHeld = dispatcherLockHeld(directory);
+  const jobs = activeJobs(store);
+  return {
+    directory,
+    dispatcherLockHeld: lockHeld,
+    queued: queuedJobCount(store),
+    pools: Object.fromEntries(Object.entries(store.pools).map(([name, capacity]) => {
+      const reserved = jobs.reduce((total, job) => total + (Object.hasOwn(job.requires, name) ? job.requires[name] : 0), 0);
+      return [name, { capacity, reserved, available: capacity - reserved }];
+    })),
+    active: jobs.map(({ id, label, state, pid, startedAt, cancelRequestedAt, requires }) => ({
+      id, label, state, pid, startedAt, cancelRequestedAt, requires, processGroup: processGroupState(pid),
+    })),
+  };
 }
 
 function launch(directory: string, store: Store, job: Job): Running {
@@ -79,7 +102,7 @@ export async function runDispatcher(directory: string, store: Store, untilIdle: 
   try {
     const stranded = activeJobs(store);
     if (stranded.length) {
-      console.error(`Jobs ${stranded.map((job) => job.id).join(", ")} retain reservations from an earlier dispatcher. Inspect and recover them with the dispatcher stopped.`);
+      console.error(`Jobs ${stranded.map((job) => job.id).join(", ")} retain reservations from an earlier dispatcher. Run resource-queue inspect for details and stop this dispatcher before recovery.`);
     }
     while (true) {
       for (const run of running.values()) {
@@ -127,19 +150,44 @@ export async function runDispatcher(directory: string, store: Store, untilIdle: 
   }
 }
 
+function interrupt(store: Store, id: number): Job {
+  return finish(store, id, {
+    exitCode: null,
+    signal: null,
+    error: "Reservation recovered after the dispatcher stopped.",
+    interrupted: true,
+  });
+}
+
 export function recover(directory: string, store: Store, id: number): Job {
   ensureSupportedPlatform();
   const lock = acquireDispatcher(directory);
   try {
     const job = getJob(store, id);
     if (job.state !== "starting" && job.state !== "running") throw new Error(`Job ${id} has no active reservation.`);
-    if (job.pid !== null && signalGroup(job.pid, 0)) throw new Error(`Process group ${job.pid} still exists. Inspect it and stop the job before recovering.`);
-    return finish(store, id, {
-      exitCode: null,
-      signal: null,
-      error: "Reservation recovered after the dispatcher stopped.",
-      interrupted: true,
-    });
+    if (processGroupState(job.pid) === "live") throw new Error(`Process group ${job.pid} still exists. Inspect it and stop the job before recovering.`);
+    return interrupt(store, id);
+  } finally {
+    lock.close();
+  }
+}
+
+export function recoverStopped(directory: string, store: Store) {
+  ensureSupportedPlatform();
+  const lock = acquireDispatcher(directory);
+  try {
+    const recovered: number[] = [];
+    const skipped: { id: number; pid: number | null; processGroup: "unknown" | "live" }[] = [];
+    for (const { id, pid } of activeJobs(store)) {
+      const processGroup = processGroupState(pid);
+      if (processGroup === "gone") {
+        interrupt(store, id);
+        recovered.push(id);
+      } else {
+        skipped.push({ id, pid, processGroup });
+      }
+    }
+    return { recovered, skipped };
   } finally {
     lock.close();
   }

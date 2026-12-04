@@ -98,6 +98,11 @@ export function listJobs(store: Store): Job[] {
   return store.db.prepare("SELECT * FROM jobs ORDER BY id").all().map(decode);
 }
 
+export function queuedJobCount(store: Store): number {
+  const row = store.db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE state = 'queued'").get();
+  return Number(row?.count);
+}
+
 export function activeJobs(store: Store): Job[] {
   return store.db.prepare("SELECT * FROM jobs WHERE state IN ('starting', 'running') ORDER BY id").all().map(decode);
 }
@@ -164,6 +169,26 @@ export function logPath(directory: string, id: number): string {
   return join(directory, "logs", `${id}.log`);
 }
 
+function databaseBusy(error: unknown): boolean {
+  return error instanceof Error && "errcode" in error && error.errcode === 5;
+}
+
+export function dispatcherLockHeld(directory: string): boolean {
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(join(directory, "dispatcher.sqlite"), { readOnly: true });
+    // Read an actual database page so an exclusive SQLite lock blocks the probe.
+    db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
+    return false;
+  } catch (error) {
+    if (databaseBusy(error)) return true;
+    if (!db && !existsSync(join(directory, "dispatcher.sqlite"))) return false;
+    throw error;
+  } finally {
+    db?.close();
+  }
+}
+
 export function acquireDispatcher(directory: string): DatabaseSync {
   // SQLite owns the OS lock and releases it if the dispatcher exits or is killed.
   // This file is separate from queue.sqlite so submitters and readers can continue.
@@ -173,7 +198,7 @@ export function acquireDispatcher(directory: string): DatabaseSync {
     return lock;
   } catch (error) {
     lock.close();
-    if (error instanceof Error && "errcode" in error && error.errcode === 5) {
+    if (databaseBusy(error)) {
       throw new Error("A dispatcher or recovery command already holds this queue.");
     }
     throw error;

@@ -24,6 +24,6 @@ Record the ID returned by `submit`. Repeat `--require NAME=UNITS` for jobs that 
 
 While waiting, work on changes that can run alongside the measurement. Keep builds and setup outside the reservation when they will leave other agents' measurements undisturbed. A `wait` timeout leaves the submitted job in place. Check that ID with `status` before retrying. Use `cancel JOB_ID` for your own obsolete job.
 
-After a dispatcher crash, an active job can still own its reservation. Inspect its job record and verify that the old process group is gone before using `recover JOB_ID --confirm-stopped`. A job may be recorded as `starting` without its PID. In that case verify the old command from its stored arguments, working directory, timestamps, and log before releasing the slots.
+After a dispatcher crash, use `resource-queue inspect` to see the dispatcher lock, pool reservations, and live or missing process groups. With the dispatcher stopped, use `recover --stopped` to release reservations for groups that have exited. For live groups, inspect their processes and coordinate stopping them before retrying. A job may be recorded as `starting` without its PID. Verify any such command and its children have exited using the recorded arguments, working directory, timestamps, and log before using `recover JOB_ID --confirm-stopped`. Then restart the dispatcher.
 
 For installation, options, and recovery details, see the [Resource Queue repository](https://github.com/firtoz/resource-queue).
