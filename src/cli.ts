@@ -1,15 +1,15 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // SPDX-License-Identifier: GPL-3.0-only
 import { createReadStream, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { cancel, getJob, init, listJobs, logPath, openStore, submit } from "./store.mjs";
-import type { Amounts, Store } from "./store.mjs";
-import { inspect, pollMs, recover, recoverStopped, runDispatcher } from "./runner.mjs";
+import { cancel, getJob, init, listJobs, logPath, openStore, submit } from "./store.ts";
+import type { Amounts, Store } from "./store.ts";
+import { inspect, pollMs, recover, recoverStopped, runDispatcher } from "./runner.ts";
 
-const help = `Usage: resource-queue [--queue DIRECTORY] COMMAND
+const help = `Usage: bun src/cli.ts [--queue DIRECTORY] COMMAND
 
 Use --queue or RESOURCE_QUEUE_DIR to identify the shared local queue.
 
@@ -183,7 +183,7 @@ async function main(argv: string[]): Promise<void> {
         break;
       }
       default:
-        throw new Error(`Unknown command ${command}. Try resource-queue --help.`);
+        throw new Error(`Unknown command ${command}. Try bun src/cli.ts --help.`);
     }
   } finally {
     store.db.close();

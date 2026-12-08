@@ -2,8 +2,8 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireDispatcher, activeJobs, dispatcherLockHeld, finish, getJob, logPath, markRunning, queuedJobCount, reserveNext } from "./store.mjs";
-import type { Job, Store } from "./store.mjs";
+import { acquireDispatcher, activeJobs, dispatcherLockHeld, finish, getJob, logPath, markRunning, queuedJobCount, reserveNext } from "./store.ts";
+import type { Job, Store } from "./store.ts";
 
 type ProcessResult = { exitCode: number | null; signal: string | null; error: string | null };
 type Running = {
@@ -102,7 +102,7 @@ export async function runDispatcher(directory: string, store: Store, untilIdle: 
   try {
     const stranded = activeJobs(store);
     if (stranded.length) {
-      console.error(`Jobs ${stranded.map((job) => job.id).join(", ")} retain reservations from an earlier dispatcher. Run resource-queue inspect for details and stop this dispatcher before recovery.`);
+      console.error(`Jobs ${stranded.map((job) => job.id).join(", ")} retain reservations from an earlier dispatcher. Run inspect for details and stop this dispatcher before recovery.`);
     }
     while (true) {
       for (const run of running.values()) {
