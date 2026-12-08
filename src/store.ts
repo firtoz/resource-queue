@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 export type Amounts = Record<string, number>;
-export type State = "queued" | "starting" | "running" | "succeeded" | "failed" | "canceled" | "interrupted";
-export type Spec = { argv: string[]; cwd: string; requires: Amounts; label?: string };
+export type State = "queued" | "starting" | "running" | "succeeded" | "failed" | "canceled" | "interrupted" | "timed-out";
+/** `timeoutSeconds` is chosen by the submitter. Without it a job may run indefinitely. */
+export type Spec = { argv: string[]; cwd: string; requires: Amounts; label?: string; timeoutSeconds?: number };
 type JobRow = {
   id: number;
   spec: string;
@@ -20,7 +21,7 @@ type JobRow = {
   error: string | null;
 };
 export type Job = Omit<JobRow, "spec"> & Spec;
-export type Store = { db: DatabaseSync; pools: Amounts };
+export type Store = { db: Database; pools: Amounts };
 
 const busyTimeoutMs = 5_000;
 
@@ -31,8 +32,9 @@ function decode(row: unknown): Job {
 
 export function init(directory: string, pools: Amounts): void {
   mkdirSync(join(directory, "logs"), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(directory, "queue.sqlite"), { timeout: busyTimeoutMs });
+  const db = new Database(join(directory, "queue.sqlite"), { strict: true });
   try {
+    db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     db.exec(`
       CREATE TABLE IF NOT EXISTS configuration (
         version INTEGER PRIMARY KEY CHECK (version = 1),
@@ -52,7 +54,7 @@ export function init(directory: string, pools: Amounts): void {
         error TEXT
       );
     `);
-    const inserted = db.prepare("INSERT OR IGNORE INTO configuration VALUES (1, ?)").run(JSON.stringify(pools));
+    const inserted = db.query("INSERT OR IGNORE INTO configuration VALUES (1, ?)").run(JSON.stringify(pools));
     if (!inserted.changes) throw new Error("The queue is already initialized. Use a new directory for different capacities.");
   } finally {
     db.close();
@@ -61,10 +63,18 @@ export function init(directory: string, pools: Amounts): void {
 
 export function openStore(directory: string): Store {
   const path = join(directory, "queue.sqlite");
-  if (!existsSync(path)) throw new Error("Queue is not initialized. Run resource-queue init first.");
-  const db = new DatabaseSync(path, { timeout: busyTimeoutMs });
+  let db: Database;
   try {
-    const row = db.prepare("SELECT pools FROM configuration WHERE version = 1").get();
+    db = new Database(path, { create: false, strict: true });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "SQLITE_CANTOPEN") {
+      throw new Error("Could not open the queue database. Check the queue path and initialize it if needed.");
+    }
+    throw error;
+  }
+  try {
+    db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    const row = db.query<{ pools: string }, []>("SELECT pools FROM configuration WHERE version = 1").get();
     if (!row) throw new Error("Queue configuration is missing.");
     return { db, pools: JSON.parse(String(row.pools)) as Amounts };
   } catch (error) {
@@ -84,27 +94,27 @@ export function submit(store: Store, spec: Spec): Job {
       throw new Error(capacity ? `${name} has capacity ${capacity}. Requested ${units}.` : `Unknown pool: ${name}.`);
     }
   }
-  const row = store.db.prepare("INSERT INTO jobs (spec, submittedAt) VALUES (?, ?) RETURNING *").get(JSON.stringify(spec), now());
+  const row = store.db.query("INSERT INTO jobs (spec, submittedAt) VALUES (?, ?) RETURNING *").get(JSON.stringify(spec), now());
   return decode(row);
 }
 
 export function getJob(store: Store, id: number): Job {
-  const row = store.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  const row = store.db.query("SELECT * FROM jobs WHERE id = ?").get(id);
   if (!row) throw new Error(`Unknown job ${id}.`);
   return decode(row);
 }
 
 export function listJobs(store: Store): Job[] {
-  return store.db.prepare("SELECT * FROM jobs ORDER BY id").all().map(decode);
+  return store.db.query("SELECT * FROM jobs ORDER BY id").all().map(decode);
 }
 
 export function queuedJobCount(store: Store): number {
-  const row = store.db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE state = 'queued'").get();
-  return Number(row?.count);
+  const row = store.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM jobs WHERE state = 'queued'").get();
+  return row?.count ?? 0;
 }
 
 export function activeJobs(store: Store): Job[] {
-  return store.db.prepare("SELECT * FROM jobs WHERE state IN ('starting', 'running') ORDER BY id").all().map(decode);
+  return store.db.query("SELECT * FROM jobs WHERE state IN ('starting', 'running') ORDER BY id").all().map(decode);
 }
 
 export function reserveNext(store: Store): Job | undefined {
@@ -116,14 +126,14 @@ export function reserveNext(store: Store): Job | undefined {
     }
   }
   const reservedForOlderJobs = new Set<string>();
-  const queued = store.db.prepare("SELECT * FROM jobs WHERE state = 'queued' ORDER BY id").all().map(decode);
+  const queued = store.db.query("SELECT * FROM jobs WHERE state = 'queued' ORDER BY id").all().map(decode);
   for (const job of queued) {
     const demands = Object.entries(job.requires);
     if (demands.some(([name, units]) => reservedForOlderJobs.has(name) || (used.get(name) ?? 0) + units > store.pools[name])) {
       for (const [name] of demands) reservedForOlderJobs.add(name);
       continue;
     }
-    const row = store.db.prepare("UPDATE jobs SET state = 'starting', startedAt = ? WHERE id = ? AND state = 'queued' RETURNING *")
+    const row = store.db.query("UPDATE jobs SET state = 'starting', startedAt = ? WHERE id = ? AND state = 'queued' RETURNING *")
       .get(now(), job.id);
     if (row) return decode(row);
   }
@@ -131,12 +141,12 @@ export function reserveNext(store: Store): Job | undefined {
 }
 
 export function markRunning(store: Store, id: number, pid: number): void {
-  store.db.prepare("UPDATE jobs SET state = 'running', pid = ? WHERE id = ? AND state = 'starting'").run(pid, id);
+  store.db.query("UPDATE jobs SET state = 'running', pid = ? WHERE id = ? AND state = 'starting'").run(pid, id);
 }
 
 export function cancel(store: Store, id: number): Job {
   const stamp = now();
-  store.db.prepare(`
+  store.db.query(`
     UPDATE jobs SET
       state = CASE WHEN state = 'queued' THEN 'canceled' ELSE state END,
       endedAt = CASE WHEN state = 'queued' THEN ? ELSE endedAt END,
@@ -151,16 +161,18 @@ export function finish(store: Store, id: number, result: {
   signal: string | null;
   error: string | null;
   interrupted?: boolean;
+  timedOut?: boolean;
 }): Job {
-  store.db.prepare(`
+  store.db.query(`
     UPDATE jobs SET state = CASE
       WHEN ? THEN 'interrupted'
+      WHEN ? THEN 'timed-out'
       WHEN cancelRequestedAt IS NOT NULL THEN 'canceled'
       WHEN ? = 0 AND ? IS NULL THEN 'succeeded'
       ELSE 'failed' END,
       endedAt = ?, exitCode = ?, signal = ?, error = ?
     WHERE id = ? AND state IN ('starting', 'running')
-  `).run(Number(Boolean(result.interrupted)), result.exitCode, result.error, now(),
+  `).run(Number(Boolean(result.interrupted)), Number(Boolean(result.timedOut)), result.exitCode, result.error, now(),
     result.exitCode, result.signal, result.error, id);
   return getJob(store, id);
 }
@@ -170,15 +182,15 @@ export function logPath(directory: string, id: number): string {
 }
 
 function databaseBusy(error: unknown): boolean {
-  return error instanceof Error && "errcode" in error && error.errcode === 5;
+  return error instanceof Error && "code" in error && error.code === "SQLITE_BUSY";
 }
 
 export function dispatcherLockHeld(directory: string): boolean {
-  let db: DatabaseSync | undefined;
+  let db: Database | undefined;
   try {
-    db = new DatabaseSync(join(directory, "dispatcher.sqlite"), { readOnly: true });
+    db = new Database(join(directory, "dispatcher.sqlite"), { readonly: true });
     // Read an actual database page so an exclusive SQLite lock blocks the probe.
-    db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
+    db.query("SELECT name FROM sqlite_schema LIMIT 1").get();
     return false;
   } catch (error) {
     if (databaseBusy(error)) return true;
@@ -189,10 +201,10 @@ export function dispatcherLockHeld(directory: string): boolean {
   }
 }
 
-export function acquireDispatcher(directory: string): DatabaseSync {
+export function acquireDispatcher(directory: string): Database {
   // SQLite owns the OS lock and releases it if the dispatcher exits or is killed.
   // This file is separate from queue.sqlite so submitters and readers can continue.
-  const lock = new DatabaseSync(join(directory, "dispatcher.sqlite"));
+  const lock = new Database(join(directory, "dispatcher.sqlite"));
   try {
     lock.exec("BEGIN EXCLUSIVE");
     return lock;

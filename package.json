@@ -4,14 +4,24 @@
   "description": "A local queue for agents sharing GPUs, simulators, and other finite resources",
   "license": "GPL-3.0-only",
   "type": "module",
-  "engines": { "node": ">=24" },
-  "os": ["linux", "darwin"],
-  "repository": { "type": "git", "url": "https://github.com/firtoz/resource-queue.git" },
-  "bin": { "resource-queue": "dist/cli.mjs" },
-  "files": ["dist", "skills", "src", "scripts/build.mjs"],
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/firtoz/resource-queue.git"
+  },
+  "bin": {
+    "resource-queue": "src/cli.ts"
+  },
+  "packageManager": "bun@1.4.4",
   "scripts": {
-    "build": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
-    "prepare": "npm run build",
-    "test": "npm run build && node --test"
+    "test": "bun test",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
   }
 }
