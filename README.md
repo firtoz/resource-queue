@@ -42,6 +42,8 @@ If tests must select an individual simulator, configure `--pool sim-a=1 --pool s
 
 The command and each argument after `--` go directly to the child process. It inherits the dispatcher's environment and receives no interactive input. Use an absolute executable path or the dispatcher's `PATH`. For per-job environment variables, use an explicit command such as `env MODE=baseline bun run benchmark`. Use commands that keep their work in the launched process group. The queue coordinates participating commands on one machine and relies on the trust of everyone who can submit to it. The queue directory can contain job arguments, working paths and logs.
 
+Add `--timeout DURATION` (`90`, `90s`, `30m` or `2h`) to stop a job that runs abnormally long. The submitter chooses it because some work is meant to run for hours. Jobs without one have no limit. The clock starts at launch. At the deadline the dispatcher stops the job's process group as `cancel` does, including descendants left behind after the command exits. The job then ends as `timed-out` and frees its slots.
+
 Each submission returns JSON with an integer job ID. Keep the ID or provide a label when coordinating with other agents.
 
 ```sh

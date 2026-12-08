@@ -12,6 +12,9 @@ type Running = {
   result?: ProcessResult;
   stopSentAt?: number;
   killSent?: boolean;
+  /** performance.now() at launch, for the job's own timeout. */
+  launchedAt: number;
+  timedOut?: boolean;
 };
 
 export const pollMs = 100;
@@ -58,7 +61,7 @@ export function inspect(directory: string, store: Store) {
 }
 
 function launch(directory: string, store: Store, job: Job): Running {
-  const run: Running = { id: job.id };
+  const run: Running = { id: job.id, launchedAt: performance.now() };
   let log: number | undefined;
   try {
     log = openSync(logPath(directory, job.id), "a", 0o600);
@@ -109,11 +112,19 @@ export async function runDispatcher(directory: string, store: Store, untilIdle: 
         const job = getJob(store, run.id);
         const groupAlive = run.pid !== undefined && signalGroup(run.pid, 0);
         if (run.result && !groupAlive) {
-          emitJobEvent("end", finish(store, run.id, run.result));
+          const result = run.timedOut
+            ? { ...run.result, timedOut: true, error: `Stopped after its ${job.timeoutSeconds}-second timeout.` }
+            : run.result;
+          emitJobEvent("end", finish(store, run.id, result));
           running.delete(run.id);
           continue;
         }
-        if (job.cancelRequestedAt && run.pid !== undefined && groupAlive) {
+        // A descendant that outlives the command still holds the group until the deadline.
+        if (job.timeoutSeconds !== undefined && !run.timedOut && groupAlive
+          && performance.now() - run.launchedAt >= job.timeoutSeconds * 1_000) {
+          run.timedOut = true;
+        }
+        if ((job.cancelRequestedAt || run.timedOut) && run.pid !== undefined && groupAlive) {
           if (run.stopSentAt === undefined) {
             signalGroup(run.pid, "SIGTERM");
             run.stopSentAt = performance.now();

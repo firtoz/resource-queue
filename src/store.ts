@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
 export type Amounts = Record<string, number>;
-export type State = "queued" | "starting" | "running" | "succeeded" | "failed" | "canceled" | "interrupted";
-export type Spec = { argv: string[]; cwd: string; requires: Amounts; label?: string };
+export type State = "queued" | "starting" | "running" | "succeeded" | "failed" | "canceled" | "interrupted" | "timed-out";
+/** `timeoutSeconds` is chosen by the submitter. Without it a job may run indefinitely. */
+export type Spec = { argv: string[]; cwd: string; requires: Amounts; label?: string; timeoutSeconds?: number };
 type JobRow = {
   id: number;
   spec: string;
@@ -160,16 +161,18 @@ export function finish(store: Store, id: number, result: {
   signal: string | null;
   error: string | null;
   interrupted?: boolean;
+  timedOut?: boolean;
 }): Job {
   store.db.query(`
     UPDATE jobs SET state = CASE
       WHEN ? THEN 'interrupted'
+      WHEN ? THEN 'timed-out'
       WHEN cancelRequestedAt IS NOT NULL THEN 'canceled'
       WHEN ? = 0 AND ? IS NULL THEN 'succeeded'
       ELSE 'failed' END,
       endedAt = ?, exitCode = ?, signal = ?, error = ?
     WHERE id = ? AND state IN ('starting', 'running')
-  `).run(Number(Boolean(result.interrupted)), result.exitCode, result.error, now(),
+  `).run(Number(Boolean(result.interrupted)), Number(Boolean(result.timedOut)), result.exitCode, result.error, now(),
     result.exitCode, result.signal, result.error, id);
   return getJob(store, id);
 }

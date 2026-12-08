@@ -15,7 +15,7 @@ Use --queue or RESOURCE_QUEUE_DIR to identify the shared local queue.
 
   init --pool NAME=CAPACITY [--pool NAME=CAPACITY ...]
   run [--until-idle]
-  submit --require NAME=UNITS [--require NAME=UNITS ...] [--cwd PATH] [--label LABEL] -- PROGRAM [ARG ...]
+  submit --require NAME=UNITS [--require NAME=UNITS ...] [--cwd PATH] [--label LABEL] [--timeout DURATION] -- PROGRAM [ARG ...]
   status [JOB_ID]
   inspect
   wait JOB_ID [--timeout SECONDS]
@@ -26,6 +26,14 @@ Use --queue or RESOURCE_QUEUE_DIR to identify the shared local queue.
 
 Actions emit JSON, and logs prints the combined stdout and stderr of the job.
 `;
+
+/** Seconds from `90`, `90s`, `30m` or `2h`. */
+function duration(value: string): number {
+  const match = /^(\d+)([smh]?)$/.exec(value);
+  const seconds = match ? Number(match[1]) * { "": 1, s: 1, m: 60, h: 3_600 }[match[2] as "" | "s" | "m" | "h"] : 0;
+  if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("--timeout takes a positive duration such as 90, 90s, 30m or 2h.");
+  return seconds;
+}
 
 function positiveInteger(raw: string, description: string): number {
   const value = Number(raw);
@@ -116,6 +124,7 @@ async function main(argv: string[]): Promise<void> {
             require: { type: "string", multiple: true },
             cwd: { type: "string" },
             label: { type: "string" },
+            timeout: { type: "string" },
           },
         });
         const cwd = realpathSync(values.cwd ?? process.cwd());
@@ -125,6 +134,7 @@ async function main(argv: string[]): Promise<void> {
           cwd,
           requires: amounts(values.require ?? [], "--require"),
           label: values.label,
+          ...(values.timeout === undefined ? {} : { timeoutSeconds: duration(values.timeout) }),
         }));
         break;
       }

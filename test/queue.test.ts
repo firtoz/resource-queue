@@ -223,3 +223,20 @@ test("a graceful shutdown drains active jobs and preserves the queue", async () 
   assert.equal(resumed.code, 0, resumed.stderr);
   assert.equal((await queue.json("status", String(waiting.id))).state, "succeeded");
 });
+
+test("a job's own timeout stops its whole process group and frees the reservation", async () => {
+  const queue = await fixture();
+  await assert.rejects(queue.cli("submit", "--require", "gpu=1", "--timeout", "0", "--", bun), { stderr: /positive duration/ });
+  // The command exits at once, leaving a descendant that keeps the group alive.
+  const stuck = await queue.json("submit", "--require", "gpu=1", "--label", "stuck", "--timeout", "1s",
+    "--", "sh", "-c", "sleep 30 & echo started");
+  assert.equal(stuck.timeoutSeconds, 1);
+  const next = await queue.submit("after-timeout", "gpu=1");
+  const { closed } = queue.dispatcher("--until-idle");
+  await assert.rejects(queue.cli("wait", String(stuck.id)), { code: 1, stdout: /"state":"timed-out".*1-second timeout/ });
+  await started(next);
+  writeFileSync(next.end, "");
+  const result = await closed;
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal((await queue.json("status", String(next.id))).state, "succeeded");
+});

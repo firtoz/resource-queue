@@ -12,12 +12,12 @@ Use the same queue directory and pool names as every agent competing for the har
 One dispatcher runs per queue. For a new queue, start `bun "$RESOURCE_QUEUE_CLI" run` in a durable terminal or session. When a queue already has a dispatcher, submit jobs to it.
 
 ```sh
-bun "$RESOURCE_QUEUE_CLI" submit --require gpu=1 --label candidate --cwd /path/to/worktree -- bun run benchmark
+bun "$RESOURCE_QUEUE_CLI" submit --require gpu=1 --label candidate --timeout 30m --cwd /path/to/worktree -- bun run benchmark
 bun "$RESOURCE_QUEUE_CLI" wait JOB_ID --timeout 600
 bun "$RESOURCE_QUEUE_CLI" logs JOB_ID
 ```
 
-Record the ID returned by `submit`. Repeat `--require NAME=UNITS` for jobs that need multiple pools at once. Submit the full sequence as one command when a comparison needs uninterrupted access across control and candidate runs. Commands inherit the dispatcher's environment. Put per-job arguments and environment overrides in the submitted command.
+Choose a `--timeout DURATION` such as `40m` that is well past the job's normal run time, so a hung command ends as `timed-out` and frees its slots. Leave it out only for work that is meant to run indefinitely. Record the ID returned by `submit`. Repeat `--require NAME=UNITS` for jobs that need multiple pools at once. Submit the full sequence as one command when a comparison needs uninterrupted access across control and candidate runs. Commands inherit the dispatcher's environment. Put per-job arguments and environment overrides in the submitted command.
 
 While waiting, work on changes that can run alongside the measurement. Keep builds and setup outside the reservation when they will leave other agents' measurements undisturbed. A `wait` timeout leaves the submitted job in place. Check that ID with `status` before retrying. Use `cancel JOB_ID` for your own obsolete job.
 
